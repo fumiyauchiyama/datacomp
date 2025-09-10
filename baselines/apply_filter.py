@@ -334,6 +334,61 @@ def load_uids_with_clip_score_helper(
     )
 
 
+def load_uids_with_info_gain_helper(
+    fs_url: Tuple[Any, str], 
+    key: str, 
+    threshold: float, 
+    gcld3_en_filter: bool,
+    clip_score_key: str,
+    clip_score_threshold: float,
+    reverse: bool = False,
+) -> np.ndarray:
+    """helper to load parquet metadata with a threshold applied to a column
+
+    Args:
+        fs_url (Tuple[Any, str]): pair of fsspec file system and parquet url
+        key (str): column we are interested in the parquet column store
+        threshold (float): threshold value to apply on the key column
+        gcld3_en_filter (bool): if ture, apply gcld3 english filtering (used for laion2b filter)
+
+    Returns:
+        np.ndarray: array of uids
+    """
+    fs, url = fs_url
+    df = None
+
+    if gcld3_en_filter:
+        df = pd.read_parquet(url, columns=["uid", "text", key, clip_score_key], filesystem=fs)
+
+        lang_detect_model = gcld3.NNetLanguageIdentifier(
+            min_num_bytes=0, max_num_bytes=1000
+        )
+        gcld3_lang_pred = df.text.apply(
+            lambda x: get_gcld3_language(x, lang_detect_model)
+        )
+        df = df[gcld3_lang_pred == "en"]
+    else:
+        df = pd.read_parquet(url, columns=["uid", key, clip_score_key], filesystem=fs)
+
+    if clip_score_threshold is not None:
+        # apply clip score threshold
+        df = df[df[clip_score_key] >= clip_score_threshold]
+
+    out_list = None
+    if reverse:
+        out_list = [
+            (int(uid[:16], 16), int(uid[16:32], 16))
+            for uid in df[df[key] <= threshold]["uid"].values
+        ]
+    else:
+        out_list = [
+            (int(uid[:16], 16), int(uid[16:32], 16))
+            for uid in df[df[key] >= threshold]["uid"].values
+        ]
+
+    return np.array(out_list, np.dtype("u8,u8"))
+
+
 def load_uids_helper(fs_url: Tuple[Any, str]) -> np.ndarray:
     """helper to read a parquet and load the uids
 
@@ -373,7 +428,7 @@ def load_metadata(
 
 
 def get_threshold(
-    metadata_dir_path: str, key: str, fraction: float, num_workers: int
+    metadata_dir_path: str, key: str, fraction: float, num_workers: int, reverse: bool = False
 ) -> float:
     """compute a threshold given a collection of metadata, a key, and a target fraction of the pool to keep
 
@@ -387,9 +442,17 @@ def get_threshold(
         float: threshold value
     """
     print("loading all metadata for threshold computation")
+    assert 0 <= fraction <= 1, "fraction must be in (0, 1]"
+    fraction = fraction if not reverse else 1 - fraction
     df = load_metadata(metadata_dir_path, num_workers=num_workers, columns=[key])
     n = int(len(df) * fraction)
     threshold = -np.sort(-df[key].values)[n]
+    print(f"threshold for {key} is {threshold}")
+    print(f"max {key} is {df[key].max()}")
+    print(f"min {key} is {df[key].min()}")
+    print(f"mean {key} is {df[key].mean()}")
+    print(f"std {key} is {df[key].std()}")
+    print(f"total {key} is {len(df)}")
 
     return threshold
 
@@ -434,6 +497,155 @@ def load_uids_with_clip_score(
         key=key,
         threshold=threshold,
         gcld3_en_filter=gcld3_en_filter,
+    )
+
+    return worker_threadpool(worker, np.concatenate, parquet_paths, num_workers)
+
+
+def downsample_df_by_ig(df: pd.DataFrame, f: float, B: int, ig_col: str = "ig") -> pd.DataFrame:
+    """
+    Args:
+        df (pd.DataFrame):
+        f (float):
+            削減率（0 < f <= 1）。例: 0.05 なら元の約5%以下になる
+        B (int):
+            ヒストグラムのビン数。
+        ig_col (str):
+            分布に使う列名（デフォルト "ig"）
+    
+    Returns:
+        pd.DataFrame: 削減後のデータフレーム（元の行 index を維持）。
+    """
+    N = len(df)
+    M = int(np.ceil(f * N))
+
+    counts, bin_edges = np.histogram(df[ig_col], bins=B)
+    bin_idx = np.digitize(df[ig_col], bins=bin_edges[:-1], right=False)  # 1～B
+
+    T = M / B
+
+    print(f"downsampling {N} entries to {M} entries with {B} bins and f={f}")
+
+    selected_indices = []
+    for b in range(1, B+1):
+        idx_b = df.index[bin_idx == b].to_numpy()
+        n_b = len(idx_b)
+        if n_b == 0:
+            continue
+        if n_b <= T:
+            # 少ない領域は全保持
+            selected_indices.extend(idx_b.tolist())
+        else:
+            # 多い領域は floor(T) 個だけランダムに選ぶ
+            pick = np.random.choice(idx_b, size=int(np.floor(T)), replace=False)
+            selected_indices.extend(pick.tolist())
+
+    output_df = df.loc[selected_indices].copy()
+    new_counts, new_bin_edges = np.histogram(output_df[ig_col], bins=B)
+
+    # save histogram
+    save_time_str = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    save_name = f"histogram_{ig_col}_{str(int(f*100))}_{save_time_str}.npz"
+    np.savez(
+        save_name,
+        counts=counts,
+        bin_edges=bin_edges,
+        new_counts=new_counts,
+        new_bin_edges=new_bin_edges,
+        bins=B,
+        f=f,
+        M=M,
+    )
+
+    return output_df
+
+
+def load_uids_with_info_gain(
+    metadata_dir_path: str,
+    arch: str,
+    target: str,
+    threshold: float,
+    fraction: float,
+    num_workers: int,
+    gcld3_en_filter: bool = False,
+    clip_score_threshold: Union[float, None] = None,
+    clip_score_fraction: Union[float, None] = None,
+    reverse: bool = False,
+    uniform_filter: bool = False,
+    num_bins: int = 1000,
+) -> np.ndarray:
+    """load in metadata with a threshold applied
+
+    Args:
+        metadata_dir_path (str): directory where metadata is stored
+        key (str): column we are interested in the parquet column store
+        threshold (float): threshold value to apply on the key column
+        fraction (float): fraction value to apply on the key column
+        num_workers (int): number of cpu workers, each of which processes a parquet
+        gcld3_en_filter (bool): if True, apply gcld3 english filtering (used for laion2b filter)
+                                Default False.
+
+    Returns:
+        np.ndarray: array of uids
+    """
+
+    # clip score
+    clip_score_key = "clip_l14_similarity_score"
+    if arch == "b32":
+        clip_score_key = "clip_b32_similarity_score"
+
+    if clip_score_threshold is None and clip_score_fraction is not None:
+        # convert a fraction into a threshold
+        clip_score_threshold = get_threshold(metadata_dir_path, clip_score_key, clip_score_fraction, num_workers)
+
+    # information gain
+
+    key = None
+    if arch == "b32":
+        if target == "img":
+            key = "ig_b32_img"
+        elif target == "txt":
+            key = "ig_b32_txt"
+        else:
+            raise ValueError(f"Unknown target {target} for info gain")
+    elif arch == "l14":
+        if target == "img":
+            key = "ig_l14_img"
+        elif target == "txt":
+            key = "ig_l14_txt"
+        else:
+            raise ValueError(f"Unknown target {target} for info gain")
+    else:
+        raise ValueError(f"Unknown arch {arch} for info gain")
+
+    if uniform_filter:
+        # uniform filter, downsample by information gain
+        print(f"downsampling by {fraction} with {key} and {arch}")
+        df = load_metadata(metadata_dir_path, num_workers=num_workers, columns=[key, "uid"])
+        df = df.reset_index(drop=True)
+        df = downsample_df_by_ig(df, fraction, num_bins, ig_col=key)
+        print(f"downsampled to {len(df)} entries")
+        inds_array = np.array(
+            [(int(uid[:16], 16), int(uid[16:32], 16)) for uid in df["uid"].values],
+            np.dtype("u8,u8"),
+        )
+        return inds_array
+
+    if threshold is None:
+        # convert a fraction into a threshold
+        threshold = get_threshold(metadata_dir_path, key, fraction, num_workers, reverse=reverse)
+
+    fs, url = fsspec.core.url_to_fs(metadata_dir_path)
+    parquet_paths = [(fs, str(x)) for x in fs.ls(url) if ".parquet" in x]
+
+    worker = partial(
+        load_uids_with_info_gain_helper,
+        key=key,
+        threshold=threshold,
+        gcld3_en_filter=gcld3_en_filter,
+        clip_score_key=clip_score_key,
+        clip_score_threshold=clip_score_threshold,
+        reverse=reverse,
     )
 
     return worker_threadpool(worker, np.concatenate, parquet_paths, num_workers)
@@ -701,6 +913,22 @@ def apply_filter(args: Any) -> None:
             None,
             args.num_workers,
             gcld3_en_filter=True,
+        )
+    elif args.name == "info_gain":
+        print(f"threshold {args.threshold} and fraction {args.fraction}")
+        uids = load_uids_with_info_gain(
+            args.metadata_dir,
+            args.ig_arch,
+            args.ig_target,
+            args.ig_threshold,
+            args.ig_fraction,
+            args.num_workers,
+            gcld3_en_filter=args.gcld3_en_filter,
+            clip_score_threshold=args.clip_score_threshold,
+            clip_score_fraction=args.clip_score_fraction,
+            reverse=args.reverse,
+            uniform_filter=args.uniform_filter,
+            num_bins=args.num_bins,
         )
     else:
         raise ValueError(f"Unknown args.name argument: {args.name}")

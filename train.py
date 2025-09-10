@@ -9,8 +9,8 @@ from pathlib import Path
 
 import torch
 from cloudpathlib import CloudPath
-from training.distributed import world_info_from_env
-from training.main import main
+from open_clip_train.distributed import world_info_from_env
+from open_clip_train.main import main
 
 from scale_configs import available_scales, get_scale_config
 
