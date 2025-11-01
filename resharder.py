@@ -1137,6 +1137,7 @@ def main(args):
         args.num_workers = len(shards)
 
     logger.info("deleting files from output directory")
+    os.makedirs(args.output_dir)
     rmtree_contents(args.output_dir, **vars(args))
 
     if args.apply_blur and not args.blur_metadata_map:
